@@ -11,7 +11,9 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from urllib.parse import urlparse
+import urllib.error
+import urllib.request
+from urllib.parse import urljoin, urlparse
 
 import yt_dlp
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -56,7 +58,7 @@ def check_browser(browser: str) -> str:
     return browser
 
 
-IMPERSONATE_SITES = ("tiktok.com", "instagram.com")
+IMPERSONATE_SITES = ("tiktok.com", "instagram.com", "pinterest.com")
 
 
 def impersonate_opt(url: str):
@@ -109,12 +111,94 @@ def base_opts(browser: str = "", url: str = "") -> dict:
     return o
 
 
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/124.0.0.0 Safari/537.36")
+PIN_ID_RE = re.compile(r"/pin/(?:[^/?#]*--)?(\d+)")
+PIN_CACHE: dict = {}  # link pin.it -> link canónico (evita repetir a resolução no info e no start)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def _host(url: str) -> str:
+    return (urlparse(url or "").hostname or "").lower()
+
+
+def is_pinterest(url: str) -> bool:
+    h = _host(url)
+    return h == "pin.it" or h.endswith(".pin.it") or bool(re.search(r"(^|\.)pinterest\.[a-z.]+$", h))
+
+
+def resolve_pinterest(url: str) -> str:
+    """Pinterest: transforma pin.it/xxxx e links regionais (pt.pinterest.com, br.pinterest.com...)
+    em https://www.pinterest.com/pin/ID/. O pin.it redireciona para o pin, mas se o yt-dlp seguir
+    toda a cadeia o Pinterest manda-o para '/?show_error=true'. Por isso lemos só os primeiros
+    redirecionamentos à mão e ficamos com o ID do pin."""
+    if not is_pinterest(url):
+        return url
+    m = PIN_ID_RE.search(urlparse(url).path)
+    if m:
+        return f"https://www.pinterest.com/pin/{m.group(1)}/"
+    if url in PIN_CACHE:
+        return PIN_CACHE[url]
+    opener = urllib.request.build_opener(_NoRedirect)
+    cur = url
+    for _ in range(6):
+        req = urllib.request.Request(cur, headers={"User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"})
+        try:
+            resp = opener.open(req, timeout=15)
+            loc, body = None, resp.read(300000).decode("utf-8", "ignore")
+        except urllib.error.HTTPError as e:
+            loc, body = e.headers.get("Location"), ""
+            if not loc and e.code not in (301, 302, 303, 307, 308):
+                break
+        except Exception:
+            break
+        if loc:
+            cur = urljoin(cur, loc)
+            m = PIN_ID_RE.search(urlparse(cur).path)
+            if m:
+                canon = f"https://www.pinterest.com/pin/{m.group(1)}/"
+                PIN_CACHE[url] = canon
+                return canon
+            continue
+        m = re.search(r"pinterest\.[a-z.]+/pin/(?:[^/\"'?#<>\s]*--)?(\d+)", body)
+        if m:
+            canon = f"https://www.pinterest.com/pin/{m.group(1)}/"
+            PIN_CACHE[url] = canon
+            return canon
+        break
+    raise HTTPException(422, "Não consegui abrir este link do Pinterest. Confirma que o pin existe e é público "
+                             "(se for do pin.it, tenta abrir no navegador e colar o link final, que tem /pin/números).")
+
+
+def pinterest_direct(pin_url: str):
+    """Plano B quando o yt-dlp falha no Pinterest: lê a página do pin e procura o ficheiro de vídeo."""
+    try:
+        req = urllib.request.Request(pin_url, headers={"User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"})
+        html = urllib.request.urlopen(req, timeout=20).read(3000000).decode("utf-8", "ignore")
+    except Exception:
+        return None
+    html = html.replace("\\/", "/").replace("\\u002F", "/")
+    mp4 = re.findall(r"https://v\d*\.pinimg\.com/videos/[^\"'\s<>\\]+?\.mp4", html)
+    if mp4:
+        def res(u):
+            m = re.search(r"/(\d{3,4})p/", u)
+            return int(m.group(1)) if m else 0
+        return max(mp4, key=res)
+    hls = re.findall(r"https://v\d*\.pinimg\.com/videos/[^\"'\s<>\\]+?\.m3u8", html)
+    return hls[0] if hls else None
+
+
 def check_url(url: str) -> str:
     """Aceita texto com um link lá dentro (ex.: 'Vê isto: https://...') e devolve só o link."""
     m = re.search(r"https?://[^\s<>\"']+", url or "")
     if not m:
         raise HTTPException(400, "Cola um link que comece por http:// ou https://")
-    return m.group(0).rstrip(".,;:!?)]}")  # tira pontuação do fim, ex.: "(link: https://...)."
+    link = m.group(0).rstrip(".,;:!?)]}")  # tira pontuação do fim, ex.: "(link: https://...)."
+    return resolve_pinterest(link)
 
 
 def pick(data: dict):
@@ -464,8 +548,16 @@ def info(url: str, browser: str = ""):
     url = check_url(url)
     browser = check_browser(browser)
     try:
-        with yt_dlp.YoutubeDL(base_opts(browser, url)) as ydl:
-            data = ydl.extract_info(url, download=False)
+        try:
+            with yt_dlp.YoutubeDL(base_opts(browser, url)) as ydl:
+                data = ydl.extract_info(url, download=False)
+        except Exception:
+            direct = pinterest_direct(url) if is_pinterest(url) else None
+            if not direct:
+                raise
+            with yt_dlp.YoutubeDL(base_opts(browser, direct)) as ydl:
+                data = ydl.extract_info(direct, download=False)
+            data["title"] = "Vídeo do Pinterest"
         data, multiple = pick(data)
     except Exception as e:
         raise HTTPException(422, f"Não foi possível ler este link: {explain(e)}")
@@ -530,8 +622,19 @@ def run_job(job_id: str, url: str, quality: str):
         opts["format"] = "bestvideo+bestaudio/best" if has_ffmpeg else "best[ext=mp4]/best"
 
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            data, _ = pick(ydl.extract_info(url, download=True))
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                data, _ = pick(ydl.extract_info(url, download=True))
+        except Interrupted:
+            raise
+        except Exception:
+            direct = pinterest_direct(url) if is_pinterest(url) else None
+            if not direct:
+                raise
+            opts.update(base_opts(job["browser"], direct))
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                data, _ = pick(ydl.extract_info(direct, download=True))
+            data["title"] = "Vídeo do Pinterest"
         if job["want"] == "stop":  # cancelado durante a fase de junção
             discard(job_id, job)
             return
