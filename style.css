@@ -697,7 +697,8 @@ dialog {
   width: min(560px, calc(100vw - 32px));
   max-height: calc(100vh - 48px);
   overflow: auto;
-  background: var(--panel);
+  overscroll-behavior: contain;
+  background: var(--dialog-bg, #121a26);
   color: var(--text);
   border: 0;
   border-radius: 12px;
@@ -706,7 +707,12 @@ dialog {
 }
 
 dialog::backdrop {
-  background: rgba(0, 0, 0, .65)
+  background: rgba(0, 0, 0, .75)
+}
+
+/* com uma janela aberta, a página por trás não rola nem pode ser usada */
+html:has(dialog[open]) {
+  overflow: hidden
 }
 
 dialog h3 {
@@ -941,12 +947,14 @@ dialog code {
    --auth-bg     = cor de fundo da janela de login (sólida, sem ver a página por trás) */
 :root {
   --auth-accent: #fb843b;
-  --auth-bg: #121a26
+  --auth-bg: #121a26;
+  --dialog-bg: #121a26 /* fundo das janelas (Tutorial, Sobre, Termos, Dúvidas...) */
 }
 
 :root[data-theme="light"] {
   --auth-accent: #793203;
-  --auth-bg: #efe6d8
+  --auth-bg: #efe6d8;
+  --dialog-bg: #efe6d8
 }
 
 #auth,
@@ -1341,15 +1349,29 @@ dialog code {
   box-sizing: border-box;
 }
 
-/* escala da interface (cabeçalho, menu, painel, botões) */
+/* escala da interface (cabeçalho, menu, painel, botões): muda --z por tamanho de ecrã */
 :root {
   --z: 1.6;
   --video-w: 60vw /* largura do vídeo: aumenta ou diminui aqui */
 }
 
+@media (max-width:1699px) {
+  :root {
+    --z: 1.35
+  }
+}
+
 @media (max-width:1280px) {
   :root {
-    --z: 1.25
+    --z: 1.2;
+    --video-w: 58vw
+  }
+}
+
+@media (max-width:1024px) {
+  :root {
+    --z: 1.1;
+    --video-w: 62vw
   }
 }
 
@@ -1359,11 +1381,61 @@ dialog code {
   }
 }
 
+.logo {
+  white-space: nowrap
+}
+
+/* tablet e abaixo: logo + menu em cima, barra do link por baixo */
+@media (max-width:1024px) {
+  header {
+    grid-template-columns: 1fr auto;
+    row-gap: 14px
+  }
+
+  .pill {
+    grid-column: 1 / -1;
+    grid-row: 2
+  }
+}
+
+/* moldura pequena: tira os traços ao lado do texto para não o cortarem */
+@media (max-width:1100px) {
+
+  .placeholder svg path[d^="M130 281"],
+  .placeholder svg path[d^="M710 281"] {
+    display: none
+  }
+}
+
+/* telemóvel: texto da moldura menor, para as linhas não passarem por cima */
+@media (max-width:600px) {
+  .placeholder span {
+    font-size: .85rem;
+    text-align: center;
+    padding: 0 12%
+  }
+
+  .stage {
+    margin-top: 16px
+  }
+}
+
 header,
 #menu,
 #msg,
 .cap,
 #card,
-#back-home {
+#back-home,
+.mus-body,
+.hero h2,
+.hero p,
+.cta,
+.auth-chip,
+dialog {
   zoom: var(--z)
+}
+
+/* janelas: a altura máxima também tem de contar com a escala */
+dialog {
+  max-height: calc((100vh - 48px) / var(--z))
 }
